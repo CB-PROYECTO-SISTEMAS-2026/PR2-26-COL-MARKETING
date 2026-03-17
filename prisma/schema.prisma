@@ -1,0 +1,129 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "mysql"
+}
+
+model Usuario {
+  idUsuario       BigInt              @id @default(autoincrement()) @db.UnsignedBigInt
+  rol             Int                 @db.TinyInt
+  nombre          String              @db.VarChar(100)
+  apellido        String              @db.VarChar(100)
+  correo          String              @unique(map: "uqUsuarioCorreo") @db.VarChar(150)
+  telefono        String?             @db.VarChar(20)
+  hashContrasena  String              @db.VarChar(255)
+  activo          Boolean             @default(true)
+  fechaCreacion   DateTime            @default(now()) @db.DateTime(0)
+
+  asignaciones    AsignacionDelegado[]
+  notificaciones  Notificacion[]
+  suscripciones   SuscripcionPush[]
+  auditorias      Auditoria[]
+}
+
+model Invitacion {
+  idInvitacion    BigInt    @id @default(autoincrement()) @db.UnsignedBigInt
+  token           String    @unique(map: "uqInvitacionToken") @db.Char(64)
+  usada           Boolean   @default(false)
+  fechaCreacion   DateTime  @default(now()) @db.DateTime(0)
+}
+
+model Estudiante {
+  idEstudiante    BigInt        @id @default(autoincrement()) @db.UnsignedBigInt
+  nombre          String        @db.VarChar(100)
+  apellido        String        @db.VarChar(100)
+  ci              String?       @db.VarChar(30)
+  carrera         String?       @db.VarChar(150)
+  telefono        String?       @db.VarChar(20)
+
+  perfiles        PerfilTesis[]
+}
+
+model PerfilTesis {
+  idPerfil        BigInt      @id @default(autoincrement()) @db.UnsignedBigInt
+  idEstudiante    BigInt      @db.UnsignedBigInt
+  titulo          String      @db.VarChar(300)
+  descripcion     String?     @db.Text
+  fechaRegistro   DateTime    @default(now()) @db.DateTime(0)
+
+  estudiante      Estudiante  @relation(fields: [idEstudiante], references: [idEstudiante], onDelete: Cascade)
+  defensas        Defensa[]
+}
+
+model Defensa {
+  idDefensa       BigInt                 @id @default(autoincrement()) @db.UnsignedBigInt
+  idPerfil        BigInt                 @db.UnsignedBigInt
+  fecha           DateTime               @db.DateTime(0)
+  lugar           String?                @db.VarChar(150)
+  estado          String?                @default("pendiente") @db.VarChar(50)
+
+  perfil          PerfilTesis            @relation(fields: [idPerfil], references: [idPerfil], onDelete: Cascade)
+  asignaciones    AsignacionDelegado[]
+  pagos           Pago[]
+}
+
+model AsignacionDelegado {
+  idAsignacion    BigInt       @id @default(autoincrement()) @db.UnsignedBigInt
+  idDefensa       BigInt       @db.UnsignedBigInt
+  idDelegado      BigInt       @db.UnsignedBigInt
+  estado          String?      @default("pendiente") @db.VarChar(50)
+  fechaAsignacion DateTime     @default(now()) @db.DateTime(0)
+
+  defensa         Defensa      @relation(fields: [idDefensa], references: [idDefensa], onDelete: Cascade)
+  delegado        Usuario      @relation(fields: [idDelegado], references: [idUsuario], onDelete: Cascade)
+  evidencias      Evidencia[]
+}
+
+model Notificacion {
+  idNotificacion  BigInt      @id @default(autoincrement()) @db.UnsignedBigInt
+  idUsuario       BigInt      @db.UnsignedBigInt
+  titulo          String?     @db.VarChar(150)
+  mensaje         String?     @db.Text
+  leida           Boolean?    @default(false)
+  fecha           DateTime?   @default(now()) @db.DateTime(0)
+
+  usuario         Usuario     @relation(fields: [idUsuario], references: [idUsuario], onDelete: Cascade)
+}
+
+model SuscripcionPush {
+  idSuscripcion   BigInt      @id @default(autoincrement()) @db.UnsignedBigInt
+  idUsuario       BigInt      @db.UnsignedBigInt
+  endpoint        String      @db.Text
+  p256dh          String?     @db.Text
+  auth            String?     @db.Text
+  fechaRegistro   DateTime?   @default(now()) @db.DateTime(0)
+
+  usuario         Usuario     @relation(fields: [idUsuario], references: [idUsuario], onDelete: Cascade)
+}
+
+model Evidencia {
+  idEvidencia     BigInt               @id @default(autoincrement()) @db.UnsignedBigInt
+  idAsignacion    BigInt               @db.UnsignedBigInt
+  urlArchivo      String               @db.Text
+  fechaSubida     DateTime?            @default(now()) @db.DateTime(0)
+
+  asignacion      AsignacionDelegado   @relation(fields: [idAsignacion], references: [idAsignacion], onDelete: Cascade)
+}
+
+model Pago {
+  idPago          BigInt      @id @default(autoincrement()) @db.UnsignedBigInt
+  idDefensa       BigInt      @db.UnsignedBigInt
+  monto           Decimal?    @db.Decimal(10, 2)
+  estado          String?     @default("pendiente") @db.VarChar(50)
+  fechaPago       DateTime?   @db.DateTime(0)
+
+  defensa         Defensa     @relation(fields: [idDefensa], references: [idDefensa], onDelete: Cascade)
+}
+
+model Auditoria {
+  idAuditoria     BigInt      @id @default(autoincrement()) @db.UnsignedBigInt
+  idUsuario       BigInt?     @db.UnsignedBigInt
+  accion          String?     @db.VarChar(150)
+  descripcion     String?     @db.Text
+  fecha           DateTime?   @default(now()) @db.DateTime(0)
+
+  usuario         Usuario?    @relation(fields: [idUsuario], references: [idUsuario], onDelete: SetNull)
+}
