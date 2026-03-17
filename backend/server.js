@@ -145,6 +145,45 @@ app.post("/api/admin/delegados", async (req, res) => {
   }
 });
 
+app.put("/api/admin/delegados/:id", async (req, res) => {
+  const { id } = req.params;
+  const { nombre, apellido, correo, telefono, password } = req.body || {};
+  if (!nombre || !apellido || !correo) {
+    return res.status(400).json({ ok: false, mensaje: "Faltan campos requeridos (nombre, apellido, correo)." });
+  }
+  try {
+    if (password && String(password).trim()) {
+      await pool.query(
+        `UPDATE Usuario
+         SET nombre = ?, apellido = ?, correo = ?, telefono = ?, hashContrasena = ?
+         WHERE idUsuario = ? AND rol = 1`,
+        [nombre.trim(), apellido.trim(), correo.trim(), telefono || null, password, id]
+      );
+    } else {
+      await pool.query(
+        `UPDATE Usuario
+         SET nombre = ?, apellido = ?, correo = ?, telefono = ?
+         WHERE idUsuario = ? AND rol = 1`,
+        [nombre.trim(), apellido.trim(), correo.trim(), telefono || null, id]
+      );
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// "Eliminar" lógico: desactivar (activo=0)
+app.delete("/api/admin/delegados/:id", async (req, res) => {
+  const { id } = req.params;
+  try {
+    await pool.query("UPDATE Usuario SET activo = 0 WHERE idUsuario = ? AND rol = 1", [id]);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
 app.put("/api/admin/usuario/:id/activo", async (req, res) => {
   const { id } = req.params;
   const { activo } = req.body || {};
