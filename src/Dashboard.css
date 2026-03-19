@@ -313,6 +313,11 @@ body {
 }
 .btn-outline:hover { background:var(--gray-100); border-color:var(--gray-400); }
 .btn-outline--full { width:100%; justify-content:center; }
+.btn-outline--active {
+  background:var(--gray-100);
+  border-color:var(--navy);
+  color:var(--navy);
+}
 
 .btn-back {
   display:inline-flex; align-items:center; gap:6px;

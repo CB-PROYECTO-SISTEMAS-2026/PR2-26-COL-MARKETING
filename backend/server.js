@@ -28,38 +28,6 @@ const pool = mysql.createPool({
   connectionLimit:    10,
 });
 
-// ── Bootstrap (tablas auxiliares) ──────────────────────────────
-async function ensureAuxTables() {
-  // Invitaciones de registro (link controlado por Admin)
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS InvitacionRegistro (
-      idInvitacion   BIGINT PRIMARY KEY AUTO_INCREMENT,
-      token          VARCHAR(80) NOT NULL UNIQUE,
-      rol            TINYINT NOT NULL DEFAULT 1,
-      creadoPor      BIGINT NULL,
-      usadoPor       BIGINT NULL,
-      usado          TINYINT NOT NULL DEFAULT 0,
-      fechaCreacion  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      fechaUso       DATETIME NULL,
-      expiraEn       DATETIME NULL
-    )
-  `);
-
-  // Pagos simbólicos por defensa (no pasarela)
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS PagoDefensa (
-      idPago        BIGINT PRIMARY KEY AUTO_INCREMENT,
-      idDefensa     BIGINT NOT NULL UNIQUE,
-      estado        VARCHAR(20) NOT NULL DEFAULT 'pendiente',
-      fechaRegistro DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      fechaPago     DATETIME NULL,
-      FOREIGN KEY (idDefensa) REFERENCES Defensa(idDefensa)
-        ON DELETE CASCADE ON UPDATE CASCADE
-    )
-  `);
-}
-ensureAuxTables().catch((e) => console.error("Error ensureAuxTables:", e.message));
-
 // ── Ping ───────────────────────────────────────────────────────
 app.get("/api/ping", async (req, res) => {
   try {
@@ -276,8 +244,16 @@ function makeToken(len = 40) {
 app.get("/api/admin/invitaciones", async (req, res) => {
   try {
     const [rows] = await pool.query(
-      `SELECT idInvitacion, token, rol, usado, fechaCreacion, fechaUso, expiraEn, creadoPor, usadoPor
-       FROM InvitacionRegistro
+      `SELECT
+         idInvitacion,
+         token,
+         usada AS usado,
+         fechaCreacion,
+         NULL AS fechaUso,
+         NULL AS expiraEn,
+         NULL AS creadoPor,
+         NULL AS usadoPor
+       FROM Invitacion
        ORDER BY fechaCreacion DESC
        LIMIT 100`
     );
@@ -288,13 +264,12 @@ app.get("/api/admin/invitaciones", async (req, res) => {
 });
 
 app.post("/api/admin/invitaciones", async (req, res) => {
-  const { creadoPor, expiraEn } = req.body || {};
   try {
     const token = makeToken(48);
     await pool.query(
-      `INSERT INTO InvitacionRegistro (token, rol, creadoPor, expiraEn)
-       VALUES (?, 1, ?, ?)`,
-      [token, creadoPor || null, expiraEn || null]
+      `INSERT INTO Invitacion (token, usada)
+       VALUES (?, 0)`,
+      [token]
     );
     res.status(201).json({ ok: true, token });
   } catch (err) {
@@ -314,17 +289,14 @@ app.post("/api/register", async (req, res) => {
     await conn.beginTransaction();
 
     const [inv] = await conn.query(
-      `SELECT idInvitacion, usado, expiraEn
-       FROM InvitacionRegistro
+      `SELECT idInvitacion, usada
+       FROM Invitacion
        WHERE token = ?
        LIMIT 1`,
       [token]
     );
     if (inv.length === 0) return res.status(404).json({ ok: false, mensaje: "Invitación no encontrada" });
-    if (inv[0].usado) return res.status(409).json({ ok: false, mensaje: "Invitación ya usada" });
-    if (inv[0].expiraEn && new Date(inv[0].expiraEn) < new Date()) {
-      return res.status(410).json({ ok: false, mensaje: "Invitación expirada" });
-    }
+    if (inv[0].usada) return res.status(409).json({ ok: false, mensaje: "Invitación ya usada" });
 
     const [u] = await conn.query(
       `INSERT INTO Usuario (rol, nombre, apellido, correo, telefono, hashContrasena, activo, fechaCreacion)
@@ -334,10 +306,10 @@ app.post("/api/register", async (req, res) => {
     const idUsuario = u.insertId;
 
     await conn.query(
-      `UPDATE InvitacionRegistro
-       SET usado = 1, usadoPor = ?, fechaUso = NOW()
+      `UPDATE Invitacion
+       SET usada = 1
        WHERE idInvitacion = ?`,
-      [idUsuario, inv[0].idInvitacion]
+      [inv[0].idInvitacion]
     );
 
     await conn.commit();
@@ -364,14 +336,14 @@ app.get("/api/admin/pagos", async (req, res) => {
          pt.titulo,
          e.nombre AS nombreEstudiante,
          e.apellido AS apellidoEstudiante,
-         COALESCE(pd.estado, 'pendiente') AS estadoPago,
-         pd.fechaPago
+         COALESCE(pg.estado, 'pendiente') AS estadoPago,
+         pg.fechaPago
        FROM Defensa d
        JOIN PerfilTesis pt ON d.idPerfil = pt.idPerfil
        JOIN Estudiante e ON pt.idEstudiante = e.idEstudiante
-       LEFT JOIN PagoDefensa pd ON pd.idDefensa = d.idDefensa
+       LEFT JOIN Pago pg ON pg.idDefensa = d.idDefensa
        WHERE d.estado = 'completada'
-         AND COALESCE(pd.estado, 'pendiente') = ?
+         AND COALESCE(pg.estado, 'pendiente') = ?
        ORDER BY d.fecha DESC`,
       [estadoNorm]
     );
@@ -386,16 +358,16 @@ app.put("/api/admin/pagos/:idDefensa/marcar", async (req, res) => {
   const { estado } = req.body || {};
   const estadoNorm = estado === "pagado" ? "pagado" : "pendiente";
   try {
-    const [exist] = await pool.query("SELECT idPago FROM PagoDefensa WHERE idDefensa = ? LIMIT 1", [idDefensa]);
+    const [exist] = await pool.query("SELECT idPago FROM Pago WHERE idDefensa = ? LIMIT 1", [idDefensa]);
     if (exist.length === 0) {
       await pool.query(
-        `INSERT INTO PagoDefensa (idDefensa, estado, fechaPago)
+        `INSERT INTO Pago (idDefensa, estado, fechaPago)
          VALUES (?, ?, ?)`,
         [idDefensa, estadoNorm, estadoNorm === "pagado" ? new Date() : null]
       );
     } else {
       await pool.query(
-        `UPDATE PagoDefensa SET estado = ?, fechaPago = ? WHERE idDefensa = ?`,
+        `UPDATE Pago SET estado = ?, fechaPago = ? WHERE idDefensa = ?`,
         [estadoNorm, estadoNorm === "pagado" ? new Date() : null, idDefensa]
       );
     }

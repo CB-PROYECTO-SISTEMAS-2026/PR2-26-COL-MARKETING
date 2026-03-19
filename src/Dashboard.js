@@ -1026,6 +1026,268 @@ function ViewAdminDelegados({ usuario }) {
   );
 }
 
+function ViewAdminInvitaciones({ usuario }) {
+  const [loading, setLoading] = useState(true);
+  const [invitaciones, setInvitaciones] = useState([]);
+  const [error, setError] = useState("");
+  const [creating, setCreating] = useState(false);
+  const [lastToken, setLastToken] = useState("");
+
+  const cargar = () => {
+    setLoading(true);
+    setError("");
+    fetch(`${API}/admin/invitaciones`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (d.ok) setInvitaciones(d.invitaciones || []);
+        else setError(d.mensaje || d.error || "No se pudo cargar invitaciones");
+      })
+      .catch(() => setError("No se pudo conectar con el servidor"))
+      .finally(() => setLoading(false));
+  };
+
+  useEffect(() => {
+    cargar();
+  }, []);
+
+  const crear = async () => {
+    setCreating(true);
+    setError("");
+    try {
+      const res = await fetch(`${API}/admin/invitaciones`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ creadoPor: usuario.id }),
+      });
+      const data = await res.json();
+      if (!data.ok || !data.token) throw new Error(data.mensaje || data.error || "No se pudo crear la invitación");
+      setLastToken(data.token);
+      cargar();
+    } catch (e) {
+      setError(e.message || "Error al crear invitación");
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const copiar = async (token) => {
+    const base = window.location.origin;
+    const link = `${base}/?token=${encodeURIComponent(token)}`;
+    try {
+      await navigator.clipboard.writeText(link);
+      alert("Enlace copiado al portapapeles");
+    } catch {
+      window.prompt("Copia el enlace:", link);
+    }
+  };
+
+  const fmtFechaHora = (f) => f ? new Date(f).toLocaleString("es-BO") : "-";
+
+  return (
+    <>
+      <div className="admin-page-head">
+        <div>
+          <h2 className="admin-page-title">Invitaciones</h2>
+          <p className="admin-page-sub">Gestiona los enlaces de registro para nuevos delegados</p>
+        </div>
+        <div className="admin-page-actions">
+          <button className="btn-primary" type="button" onClick={crear} disabled={creating}>
+            <Ico d={icons.share} size={16} /> {creating ? "Generando..." : "Nueva invitación"}
+          </button>
+          <button className="btn-outline" type="button" onClick={cargar}>Recargar</button>
+        </div>
+      </div>
+
+      <div className="admin-panel">
+        {lastToken && (
+          <div className="detail-section" style={{ marginBottom: 16 }}>
+            <h4 className="detail-section__title">Última invitación generada</h4>
+            <p className="ev-info" style={{ marginBottom: 8 }}>
+              Enlace de registro (solo para delegados invitados):
+            </p>
+            <code style={{ display: "block", padding: "8px 10px", background: "#f8f9fb", borderRadius: 8, fontSize: ".8rem", overflowX: "auto" }}>
+              {`${window.location.origin}/?token=${lastToken}`}
+            </code>
+          </div>
+        )}
+
+        {loading ? <Spinner /> : (
+          <>
+            {error && <p className="form__error" style={{ marginBottom: 12 }}>{error}</p>}
+            {invitaciones.length === 0 ? (
+              <Empty texto="Aún no hay invitaciones generadas" />
+            ) : (
+              <div className="table-wrap">
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>Token</th>
+                      <th>Estado</th>
+                      <th>Fecha creación</th>
+                      <th>Fecha uso</th>
+                      <th>Acciones</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {invitaciones.map((inv) => (
+                      <tr key={inv.idInvitacion}>
+                        <td className="td-truncate">{inv.token}</td>
+                        <td>
+                          <span className={`badge ${inv.usado ? "badge--pagado" : "badge--pend-pago"}`}>
+                            {inv.usado ? "Usado" : "Disponible"}
+                          </span>
+                        </td>
+                        <td>{fmtFechaHora(inv.fechaCreacion)}</td>
+                        <td>{fmtFechaHora(inv.fechaUso)}</td>
+                        <td>
+                          <button className="btn-outline" type="button" onClick={() => copiar(inv.token)}>
+                            Copiar enlace
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </>
+  );
+}
+
+function ViewAdminPagos() {
+  const [estado, setEstado] = useState("pendiente"); // "pendiente" | "pagado"
+  const [loading, setLoading] = useState(true);
+  const [lista, setLista] = useState([]);
+  const [error, setError] = useState("");
+
+  const cargar = (est = estado) => {
+    setLoading(true);
+    setError("");
+    fetch(`${API}/admin/pagos?estado=${est}`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (d.ok) setLista(d.pagos || []);
+        else setError(d.mensaje || d.error || "No se pudieron cargar los pagos");
+      })
+      .catch(() => setError("No se pudo conectar con el servidor"))
+      .finally(() => setLoading(false));
+  };
+
+  useEffect(() => {
+    cargar("pendiente");
+  }, []);
+
+  const cambiarEstadoVista = (nuevo) => {
+    setEstado(nuevo);
+    cargar(nuevo);
+  };
+
+  const marcar = async (idDefensa, nuevoEstado) => {
+    setError("");
+    try {
+      const res = await fetch(`${API}/admin/pagos/${idDefensa}/marcar`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ estado: nuevoEstado }),
+      });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.mensaje || data.error || "No se pudo actualizar el pago");
+      cargar(estado);
+    } catch (e) {
+      setError(e.message || "Error al actualizar pago");
+    }
+  };
+
+  return (
+    <>
+      <div className="admin-page-head">
+        <div>
+          <h2 className="admin-page-title">Pagos Pendientes</h2>
+          <p className="admin-page-sub">Control de pagos simbólicos a delegados</p>
+        </div>
+        <div className="admin-page-actions">
+          <button
+            className={`btn-outline${estado === "pendiente" ? " btn-outline--active" : ""}`}
+            type="button"
+            onClick={() => cambiarEstadoVista("pendiente")}
+          >
+            Pendientes
+          </button>
+          <button
+            className={`btn-outline${estado === "pagado" ? " btn-outline--active" : ""}`}
+            type="button"
+            onClick={() => cambiarEstadoVista("pagado")}
+          >
+            Pagados
+          </button>
+        </div>
+      </div>
+
+      <div className="admin-panel">
+        {loading ? <Spinner /> : (
+          <>
+            {error && <p className="form__error" style={{ marginBottom: 12 }}>{error}</p>}
+            {lista.length === 0 ? (
+              <Empty texto={estado === "pendiente" ? "No hay pagos pendientes" : "No hay pagos registrados"} />
+            ) : (
+              <div className="table-wrap">
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>Estudiante</th>
+                      <th>Perfil de tesis</th>
+                      <th>Fecha defensa</th>
+                      <th>Estado pago</th>
+                      <th>Acciones</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {lista.map((d) => (
+                      <tr key={d.idDefensa}>
+                        <td className="td-bold">{d.nombreEstudiante} {d.apellidoEstudiante}</td>
+                        <td className="td-truncate">{d.titulo}</td>
+                        <td>{fFechaCorta(d.fecha)}</td>
+                        <td>
+                          <span className={`badge ${d.estadoPago === "pagado" ? "badge--pagado" : "badge--pend-pago"}`}>
+                            {d.estadoPago === "pagado" ? "Pagado" : "Pendiente"}
+                          </span>
+                        </td>
+                        <td>
+                          {d.estadoPago === "pagado" ? (
+                            <button
+                              className="btn-outline"
+                              type="button"
+                              onClick={() => marcar(d.idDefensa, "pendiente")}
+                            >
+                              Marcar como pendiente
+                            </button>
+                          ) : (
+                            <button
+                              className="btn-primary"
+                              type="button"
+                              style={{ backgroundColor: "#1a9e57" }}
+                              onClick={() => marcar(d.idDefensa, "pagado")}
+                            >
+                              Pago realizado
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </>
+  );
+}
+
 function AdminSidebar({ usuario, active, onChange, onLogout }) {
   const items = [
     { key:"admin_dashboard", label:"Dashboard" },
@@ -1135,6 +1397,10 @@ export default function Dashboard({ usuario, onLogout }) {
           return <ViewAdminDashboard defensas={defensas} />;
         case "admin_delegados":
           return <ViewAdminDelegados usuario={usuario} />;
+        case "admin_invitaciones":
+          return <ViewAdminInvitaciones usuario={usuario} />;
+        case "admin_pagos":
+          return <ViewAdminPagos />;
         case "admin_crear":
           return (
             <ViewAdminCrearDefensa
