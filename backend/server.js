@@ -614,10 +614,13 @@ app.post("/api/push/subscribe", async (req, res) => {
   if (!idUsuario || !subscription) return res.status(400).json({ ok: false });
   const { endpoint, keys } = subscription;
   try {
+    // Eliminar suscripción previa del mismo endpoint (si el dispositivo re-registra)
     await pool.query(
-      `INSERT INTO PushSubscripcion (idUsuario, endpoint, p256dh, auth)
-       VALUES (?, ?, ?, ?)
-       ON DUPLICATE KEY UPDATE p256dh = VALUES(p256dh), auth = VALUES(auth)`,
+      "DELETE FROM SuscripcionPush WHERE idUsuario = ? AND endpoint = ?",
+      [idUsuario, endpoint]
+    );
+    await pool.query(
+      "INSERT INTO SuscripcionPush (idUsuario, endpoint, p256dh, auth) VALUES (?, ?, ?, ?)",
       [idUsuario, endpoint, keys.p256dh, keys.auth]
     );
     res.json({ ok: true });
@@ -626,17 +629,67 @@ app.post("/api/push/subscribe", async (req, res) => {
   }
 });
 
-// Función interna para enviar push a un usuario
+// Función interna para enviar push + guardar notificación en BD
 async function notificarUsuario(idUsuario, titulo, cuerpo) {
   try {
+    // Guardar notificación en BD para el historial in-app
+    await pool.query(
+      "INSERT INTO Notificacion (idUsuario, titulo, mensaje) VALUES (?, ?, ?)",
+      [idUsuario, titulo, cuerpo]
+    );
+    console.log(`[Notif] Guardada para usuario ${idUsuario}: ${titulo}`);
+  } catch (err) {
+    console.error(`[Notif] Error al guardar en BD para usuario ${idUsuario}:`, err.message);
+  }
+  try {
+    // Enviar push si hay suscripciones registradas
     const [subs] = await pool.query(
-      "SELECT endpoint, p256dh, auth FROM PushSubscripcion WHERE idUsuario = ?",
+      "SELECT endpoint, p256dh, auth FROM SuscripcionPush WHERE idUsuario = ?",
       [idUsuario]
     );
+    console.log(`[Push] ${subs.length} suscripcion(es) para usuario ${idUsuario}`);
     for (const sub of subs) {
       const pushSub = { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } };
       await webpush.sendNotification(pushSub, JSON.stringify({ titulo, cuerpo }))
-        .catch(() => {}); // Si falla (suscripción expirada) ignorar
+        .catch(e => console.error(`[Push] Error enviando a ${sub.endpoint.slice(0,40)}:`, e.message));
     }
-  } catch (_) {}
+  } catch (err) {
+    console.error(`[Push] Error consultando suscripciones:`, err.message);
+  }
 }
+
+// ── GET notificaciones de un usuario ──────────────────
+app.get("/api/notificaciones/:idUsuario", async (req, res) => {
+  const { idUsuario } = req.params;
+  try {
+    const [rows] = await pool.query(
+      "SELECT idNotificacion, titulo, mensaje, leida, fecha FROM Notificacion WHERE idUsuario = ? ORDER BY fecha DESC LIMIT 50",
+      [idUsuario]
+    );
+    res.json({ ok: true, notificaciones: rows });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// ── Marcar todas como leídas ──────────────────────────
+app.put("/api/notificaciones/leer-todas/:idUsuario", async (req, res) => {
+  const { idUsuario } = req.params;
+  try {
+    await pool.query("UPDATE Notificacion SET leida = 1 WHERE idUsuario = ?", [idUsuario]);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// ── Marcar una notificación como leída ────────────────
+app.put("/api/notificaciones/:id/leer", async (req, res) => {
+  const { id } = req.params;
+  try {
+    await pool.query("UPDATE Notificacion SET leida = 1 WHERE idNotificacion = ?", [id]);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
