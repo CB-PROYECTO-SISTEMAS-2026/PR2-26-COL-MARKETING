@@ -25,6 +25,7 @@ yarn-error.log*
 # backend
 backend/node_modules
 backend/uploads
+backend/.env
 
 # frontend env
 .env.production
