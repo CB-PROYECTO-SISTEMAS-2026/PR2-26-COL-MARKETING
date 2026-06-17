@@ -1,8 +1,11 @@
 import { NextResponse } from "next/server";
 import { getPool } from "@/lib/db";
-import { enviarCodigoRecuperacion } from "@/lib/email";
+import { SmtpEmailError, enviarCorreoRecuperacion } from "@/lib/email";
 
 export const runtime = "nodejs";
+
+const MENSAJE_GENERICO_OK =
+  "Si el correo está registrado, enviaremos un código de recuperación.";
 
 export async function POST(request: Request) {
   const { correo } = await request.json();
@@ -19,9 +22,8 @@ export async function POST(request: Request) {
     );
     const list = rows as { idUsuario: number; nombre: string }[];
 
-    // Siempre respondemos ok para no revelar si el correo existe
     if (list.length === 0) {
-      return NextResponse.json({ ok: true });
+      return NextResponse.json({ ok: true, mensaje: MENSAJE_GENERICO_OK });
     }
 
     const usuario = list[0];
@@ -35,11 +37,23 @@ export async function POST(request: Request) {
       [usuario.idUsuario, codigo, expira, codigo, expira],
     );
 
-    await enviarCodigoRecuperacion(correo.trim(), usuario.nombre, codigo);
+    await enviarCorreoRecuperacion({
+      to: correo.trim(),
+      codigo,
+      nombre: usuario.nombre,
+    });
 
     return NextResponse.json({ ok: true });
   } catch (err) {
-    const mensaje = err instanceof Error ? err.message : "Error interno";
-    return NextResponse.json({ ok: false, mensaje }, { status: 500 });
+    if (err instanceof SmtpEmailError) {
+      console.error("[recuperar-password] fallo SMTP:", err.message);
+      return NextResponse.json({ ok: false, mensaje: err.message }, { status: 503 });
+    }
+
+    console.error("[recuperar-password]", err);
+    return NextResponse.json(
+      { ok: false, mensaje: "Error interno al procesar la solicitud." },
+      { status: 500 },
+    );
   }
 }

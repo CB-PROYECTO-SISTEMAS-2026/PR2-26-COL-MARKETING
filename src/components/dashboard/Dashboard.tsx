@@ -1,23 +1,29 @@
-// src\components\dashboard\Dashboard.tsx
+﻿// src\components\dashboard\Dashboard.tsx
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { useAuth } from "@/providers/AuthProvider";
+import PushSubscribe from "@/components/pwa/PushSubscribe";
 import {
   adminPathFromNav,
   delegadoPathFromNav,
   navFromAdminPath,
   navFromDelegadoPath,
 } from "@/lib/routes";
-import { 
-  changePasswordSchema, 
-  defensaSchema, 
-  evidenciaSchema, 
-  signupSchema 
+import {
+  buildFechaHoraISO,
+  isoALocalNaive,
+  localNaiveAISO,
+  parseNombreEstudiante,
+  validarFechaHoraDefensa,
+} from "@/lib/defensa-form";
+import {
+  defensaEditarSchema,
+  delegadoEditarSchema,
+  delegadoNuevoSchema,
 } from "@/lib/schemas";
-import { ZodError } from "zod";
-import "./Dashboard.css";
+import "@/components/dashboard/Dashboard.css";
 
 const API = "/api";
 
@@ -46,6 +52,8 @@ interface Defensa {
   nombreDelegado?: string;
   apellidoDelegado?: string;
   idDelegado?: number;
+  motivoRechazo?: string | null;
+  tieneEvidencia?: boolean;
 }
 
 interface Delegado {
@@ -64,11 +72,23 @@ interface Pago {
   monto: number;
   estado: string;
   fechaPago: string | null;
+  titulo?: string;
   nombreEstudiante: string;
   apellidoEstudiante: string;
   nombreDelegado?: string;
   apellidoDelegado?: string;
   fecha: string;
+}
+
+function esPagoCompletado(estado?: string | null, fechaPago?: string | null) {
+  if (fechaPago) return true;
+  if (!estado) return false;
+  const e = String(estado).toLowerCase().trim();
+  return e === "completado" || e === "pagado";
+}
+
+function esPagoPendiente(estado?: string | null, fechaPago?: string | null) {
+  return !esPagoCompletado(estado, fechaPago);
 }
 
 // ICONOS
@@ -242,30 +262,106 @@ const icons: Record<string, React.ReactNode> = {
 };
 
 // HELPERS
-const fFecha = (f: string) =>
-  f
-    ? new Date(f).toLocaleDateString("es-BO", {
-        weekday: "long",
-        day: "numeric",
-        month: "long",
-        year: "numeric",
-      })
-    : "-";
-const fFechaCorta = (f: string) =>
-  f
-    ? new Date(f).toLocaleDateString("es-BO", {
-        day: "2-digit",
-        month: "2-digit",
-        year: "numeric",
-      })
-    : "-";
-const fHora = (f: string) =>
-  f
-    ? new Date(f).toLocaleTimeString("es-BO", {
-        hour: "2-digit",
-        minute: "2-digit",
-      })
-    : "-";
+// Las fechas de defensa se manejan como wall-clock literal: lo que está en la
+// cadena (ISO o "YYYY-MM-DD HH:MM:SS") es lo que el usuario ve y edita. No
+// hacemos conversión de timezone para evitar desfases por años extremos o por
+// la zona horaria del proceso.
+const MESES_ES = [
+  "enero",
+  "febrero",
+  "marzo",
+  "abril",
+  "mayo",
+  "junio",
+  "julio",
+  "agosto",
+  "septiembre",
+  "octubre",
+  "noviembre",
+  "diciembre",
+];
+const DIAS_ES = [
+  "domingo",
+  "lunes",
+  "martes",
+  "miércoles",
+  "jueves",
+  "viernes",
+  "sábado",
+];
+
+const fFecha = (f: string) => {
+  if (!f) return "-";
+  const m = f.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return "-";
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  // Día de la semana usando algoritmo de Zeller (timezone-independent).
+  const yy = mo < 3 ? y - 1 : y;
+  const mm = mo < 3 ? mo + 12 : mo;
+  const k = yy % 100;
+  const j = Math.floor(yy / 100);
+  const h =
+    (d +
+      Math.floor((13 * (mm + 1)) / 5) +
+      k +
+      Math.floor(k / 4) +
+      Math.floor(j / 4) +
+      5 * j) %
+    7;
+  // Zeller: 0=sábado, 1=domingo, ..., 6=viernes → mapear a domingo=0..sábado=6.
+  const idxDia = (h + 6) % 7;
+  return `${DIAS_ES[idxDia]}, ${d} de ${MESES_ES[mo - 1]} de ${y}`;
+};
+const fFechaCorta = (f: string) => {
+  if (!f) return "-";
+  const m = f.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return "-";
+  return `${m[3]}/${m[2]}/${m[1]}`;
+};
+const fHora = (f: string) => {
+  if (!f) return "-";
+  const m = f.match(/[T ](\d{2}):(\d{2})/);
+  if (!m) return "-";
+  let h = Number(m[1]);
+  const mins = m[2];
+  const ampm = h >= 12 ? "p. m." : "a. m.";
+  h = h % 12 || 12;
+  return `${h.toString().padStart(2, "0")}:${mins} ${ampm}`;
+};
+
+function estadoAdminDefensa(d: Defensa): string {
+  if (d.estadoAsignacion) return d.estadoAsignacion;
+  if (!d.nombreDelegado && !d.idDelegado) return "sin asignar";
+  return d.estado || "pendiente";
+}
+
+function esEstadoFinalizado(estado: string) {
+  const norm = String(estado).toLowerCase().trim();
+  return (
+    norm === "completada" ||
+    norm === "completado" ||
+    norm === "cancelada" ||
+    norm === "cancelado"
+  );
+}
+
+function esDefensaCompletada(d: Defensa) {
+  const estado = String(d.estado ?? "")
+    .toLowerCase()
+    .trim();
+  const estadoAsignacion = String(d.estadoAsignacion ?? "")
+    .toLowerCase()
+    .trim();
+  return (
+    estado === "completada" ||
+    estado === "completado" ||
+    estadoAsignacion === "completada" ||
+    estadoAsignacion === "completado" ||
+    Boolean(d.tieneEvidencia)
+  );
+}
 
 function BadgeEstado({ estado }: { estado: string }) {
   const map: Record<string, string> = {
@@ -275,6 +371,7 @@ function BadgeEstado({ estado }: { estado: string }) {
     completada: "badge--completada",
     completado: "badge--completada",
     convocada: "badge--convocada",
+    cancelada: "badge--cancelada",
     "sin asignar": "badge--sin-asignar",
   };
   const labels: Record<string, string> = {
@@ -284,6 +381,7 @@ function BadgeEstado({ estado }: { estado: string }) {
     completada: "Completada",
     completado: "Completada",
     convocada: "Convocada",
+    cancelada: "Cancelada",
     "sin asignar": "Sin asignar",
   };
   const cls = map[estado?.toLowerCase()] || "badge--pendiente";
@@ -711,7 +809,6 @@ function VistaEvidencia({
   const [pdf, setPdf] = useState<File | null>(null);
   const [comentarios, setComent] = useState("");
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
   return (
     <>
       <Topbar usuario={usuario} />
@@ -770,31 +867,14 @@ function VistaEvidencia({
             value={comentarios}
             onChange={(e) => setComent(e.target.value)}
           />
-          {error && <p className="form__error">{error}</p>}
         </div>
         <button
           className="btn-primary btn-primary--full"
           disabled={loading}
           onClick={async () => {
-            setError("");
-            try {
-              // Validar con Zod
-              evidenciaSchema.parse({
-                tieneImagen: !!imagen,
-                tienePdf: !!pdf,
-                comentarios
-              });
-
-              setLoading(true);
-              await onEnviar({ defensa, imagen, pdf, comentarios });
-              setLoading(false);
-            } catch (err: any) {
-              if (err instanceof ZodError) {
-                setError(err.issues[0].message);
-              } else {
-                setError("Error al enviar evidencia");
-              }
-            }
+            setLoading(true);
+            await onEnviar({ defensa, imagen, pdf, comentarios });
+            setLoading(false);
           }}
         >
           {loading ? (
@@ -819,6 +899,19 @@ function VistaCompletadas({
   loading: boolean;
 }) {
   const lista = defensas.filter((d) => d.estadoAsignacion === "completada");
+  const [isMobile, setIsMobile] = useState(false);
+
+  useEffect(() => {
+    const mm = window.matchMedia("(max-width: 767px)");
+    const update = () => setIsMobile(mm.matches);
+    update();
+    mm.addEventListener?.("change", update);
+    window.addEventListener("resize", update);
+    return () => {
+      mm.removeEventListener?.("change", update);
+      window.removeEventListener("resize", update);
+    };
+  }, []);
   return (
     <>
       <Topbar usuario={usuario} />
@@ -829,6 +922,40 @@ function VistaCompletadas({
         </div>
         {loading ? (
           <Spinner />
+        ) : lista.length === 0 ? (
+          <Vacio texto="Sin registros" />
+        ) : isMobile ? (
+          <div className="comp-cards">
+            {lista.map((d) => (
+              <div key={d.idDefensa} className="comp-card">
+                <div className="comp-card__head">
+                  <div>
+                    <div className="comp-card__student">
+                      {d.nombreEstudiante} {d.apellidoEstudiante}
+                    </div>
+                    <div className="comp-card__title">{d.titulo}</div>
+                  </div>
+                  <div className="comp-card__meta">
+                    <div className="comp-card__date">
+                      {fFechaCorta(d.fecha)}
+                    </div>
+                    {d.lugar && (
+                      <div className="comp-card__place">{d.lugar}</div>
+                    )}
+                  </div>
+                </div>
+                <div className="comp-card__footer">
+                  <span
+                    className={`badge ${esPagoCompletado(d.estadoPago) ? "badge--pagado" : "badge--pend-pago"}`}
+                  >
+                    {esPagoCompletado(d.estadoPago, null)
+                      ? "Completado"
+                      : "Pendiente"}
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
         ) : (
           <div className="table-wrap">
             <table className="table">
@@ -841,32 +968,24 @@ function VistaCompletadas({
                 </tr>
               </thead>
               <tbody>
-                {lista.length === 0 ? (
-                  <tr>
-                    <td colSpan={4} className="td-empty">
-                      Sin registros
+                {lista.map((d) => (
+                  <tr key={d.idDefensa}>
+                    <td className="td-bold">
+                      {d.nombreEstudiante} {d.apellidoEstudiante}
+                    </td>
+                    <td className="td-truncate">{d.titulo}</td>
+                    <td>{fFechaCorta(d.fecha)}</td>
+                    <td>
+                      <span
+                        className={`badge ${esPagoCompletado(d.estadoPago) ? "badge--pagado" : "badge--pend-pago"}`}
+                      >
+                        {esPagoCompletado(d.estadoPago, null)
+                          ? "Completado"
+                          : "Pendiente"}
+                      </span>
                     </td>
                   </tr>
-                ) : (
-                  lista.map((d) => (
-                    <tr key={d.idDefensa}>
-                      <td className="td-bold">
-                        {d.nombreEstudiante} {d.apellidoEstudiante}
-                      </td>
-                      <td className="td-truncate">{d.titulo}</td>
-                      <td>{fFechaCorta(d.fecha)}</td>
-                      <td>
-                        <span
-                          className={`badge ${d.estadoPago === "pagado" ? "badge--pagado" : "badge--pend-pago"}`}
-                        >
-                          {d.estadoPago === "pagado"
-                            ? "Pago realizado"
-                            : "Pendiente"}
-                        </span>
-                      </td>
-                    </tr>
-                  ))
-                )}
+                ))}
               </tbody>
             </table>
           </div>
@@ -884,7 +1003,6 @@ function VistaPerfil({
   onLogout: () => void;
 }) {
   const [modalPass, setModalPass] = useState(false);
-  const [notifs, setNotifs] = useState(true);
   const [passForm, setPassForm] = useState({
     actual: "",
     nueva: "",
@@ -893,33 +1011,25 @@ function VistaPerfil({
   const [passMsg, setPassMsg] = useState("");
 
   const handleChangePass = async () => {
-    setPassMsg("");
-    try {
-      // Validar con Zod
-      changePasswordSchema.parse(passForm);
-
-      const res = await fetch(`${API}/usuario/${usuario.id}/password`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ actual: passForm.actual, nueva: passForm.nueva }),
-      });
-      const data = await res.json();
-      if (data.ok) {
-        setPassMsg("Contraseña actualizada ✓");
-        setTimeout(() => {
-          setModalPass(false);
-          setPassMsg("");
-          setPassForm({ actual: "", nueva: "", confirmar: "" });
-        }, 1500);
-      } else {
-        setPassMsg(data.mensaje || "Error");
-      }
-    } catch (err) {
-      if (err instanceof ZodError) {
-        setPassMsg(err.issues[0].message);
-      } else {
-        setPassMsg("Error de conexión");
-      }
+    if (passForm.nueva !== passForm.confirmar) {
+      setPassMsg("Las contraseñas no coinciden");
+      return;
+    }
+    const res = await fetch(`${API}/usuario/${usuario.id}/password`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ actual: passForm.actual, nueva: passForm.nueva }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      setPassMsg("Contraseña actualizada ✓");
+      setTimeout(() => {
+        setModalPass(false);
+        setPassMsg("");
+        setPassForm({ actual: "", nueva: "", confirmar: "" });
+      }, 1500);
+    } else {
+      setPassMsg(data.mensaje || "Error");
     }
   };
 
@@ -971,33 +1081,11 @@ function VistaPerfil({
           </button>
         </div>
 
-        <div className="detail-section">
-          <h4 className="detail-section__title">Notificaciones</h4>
-          <div className="toggle-row">
-            <div>
-              <p className="toggle-label">Activar notificaciones</p>
-              <p className="toggle-sub">
-                Recibir alertas de nuevas convocatorias
-              </p>
-            </div>
-
-            <label
-              className={`toggle ${notifs ? "toggle--on" : ""}`}
-              htmlFor="perfil-notificaciones"
-              aria-label="Activar o desactivar notificaciones"
-              title="Activar o desactivar notificaciones"
-            >
-              <input
-                id="perfil-notificaciones"
-                type="checkbox"
-                checked={notifs}
-                onChange={(e) => setNotifs(e.target.checked)}
-                className="sr-only"
-              />
-              <span className="toggle__knob" />
-            </label>
+        {usuario.rol === 1 && (
+          <div className="detail-section">
+            <PushSubscribe usuarioId={usuario.id} />
           </div>
-        </div>
+        )}
 
         <button className="btn-logout-full" onClick={onLogout}>
           <Ico d={icons.logout} size={18} /> Cerrar sesión
@@ -1092,6 +1180,23 @@ function VistaAdminDashboard({
   defensas: Defensa[];
   onNav: (k: string) => void;
 }) {
+  const [pagosPendientes, setPagosPendientes] = useState(0);
+
+  useEffect(() => {
+    fetch(`${API}/admin/pagos`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (d.ok && Array.isArray(d.pagos)) {
+          setPagosPendientes(
+            typeof d.pendientes === "number"
+              ? d.pendientes
+              : (d.pagos || []).length,
+          );
+        }
+      })
+      .catch(() => {});
+  }, []);
+
   const hoy = new Date();
   const defensasHoy = defensas.filter((x) => {
     const fx = new Date(x.fecha);
@@ -1128,7 +1233,12 @@ function VistaAdminDashboard({
       tone: "green",
       ico: icons.checkCirc,
     },
-    { label: "Pagos pendientes", value: 0, tone: "yellow", ico: icons.dollar },
+    {
+      label: "Pagos pendientes",
+      value: pagosPendientes,
+      tone: "yellow",
+      ico: icons.dollar,
+    },
   ];
 
   return (
@@ -1227,16 +1337,27 @@ function VistaAdminDefensas({
   delegados,
   onIrCrear,
   onRecargar,
+  onQuitarDefensa,
 }: {
   defensas: Defensa[];
   loading: boolean;
   delegados: Delegado[];
   onIrCrear: () => void;
-  onRecargar: () => void;
+  onRecargar: () => void | Promise<void>;
+  onQuitarDefensa: (idDefensa: number) => void;
 }) {
+  const router = useRouter();
   const [busqueda, setBusqueda] = useState("");
   const [filtroDelegado, setFiltro] = useState("");
+  const [filtroEstado, setFiltroEstado] = useState("");
   const [modalAsignar, setModalAsignar] = useState<Defensa | null>(null);
+  const [modalVer, setModalVer] = useState<Defensa | null>(null);
+  const [editForm, setEditForm] = useState<Defensa | null>(null);
+  const [editLoading, setEditLoading] = useState(false);
+  const [editMsg, setEditMsg] = useState("");
+  const [editFieldErrors, setEditFieldErrors] = useState<
+    Record<string, string>
+  >({});
   const [busqDelegado, setBusqDelegado] = useState("");
   const [delegadoSel, setDelegadoSel] = useState<Delegado | null>(null);
   const [msgAsignar, setMsgAsignar] = useState("");
@@ -1251,13 +1372,35 @@ function VistaAdminDefensas({
     const matchDel =
       !filtroDelegado ||
       `${d.nombreDelegado} ${d.apellidoDelegado}`.includes(filtroDelegado);
-    return matchBusq && matchDel;
+    const estado = estadoAdminDefensa(d).toLowerCase();
+    const matchEstado =
+      !filtroEstado ||
+      (filtroEstado === "pendientes"
+        ? ![
+            "completada",
+            "completado",
+            "rechazada",
+            "cancelada",
+            "sin asignar",
+          ].includes(estado)
+        : filtroEstado === "completadas"
+          ? ["completada", "completado"].includes(estado)
+          : filtroEstado === "rechazadas"
+            ? estado === "rechazada"
+            : filtroEstado === "canceladas"
+              ? estado === "cancelada"
+              : filtroEstado === "sin asignar"
+                ? estado === "sin asignar"
+                : true);
+    return matchBusq && matchDel && matchEstado;
   });
 
-  const delegadosFiltrados = delegados.filter((d) =>
-    `${d.nombre} ${d.apellido}`
-      .toLowerCase()
-      .includes(busqDelegado.toLowerCase()),
+  const delegadosFiltrados = delegados.filter(
+    (d) =>
+      Number(d.activo) !== 0 &&
+      `${d.nombre} ${d.apellido}`
+        .toLowerCase()
+        .includes(busqDelegado.toLowerCase()),
   );
 
   const handleAsignar = async () => {
@@ -1277,8 +1420,8 @@ function VistaAdminDefensas({
         setModalAsignar(null);
         setDelegadoSel(null);
         setBusqDelegado("");
-        onRecargar();
-      } else setMsgAsignar(data.error || "Error al asignar");
+        await onRecargar();
+      } else setMsgAsignar(data.mensaje || data.error || "Error al asignar");
     } catch {
       setMsgAsignar("Sin conexión");
     }
@@ -1286,8 +1429,120 @@ function VistaAdminDefensas({
 
   const handleEliminar = async (idDefensa: number) => {
     if (!window.confirm("¿Eliminar esta defensa?")) return;
-    await fetch(`${API}/defensas/${idDefensa}`, { method: "DELETE" });
-    onRecargar();
+    try {
+      const res = await fetch(`${API}/defensas/${idDefensa}`, {
+        method: "DELETE",
+      });
+      const data = await res.json();
+      if (data.ok) {
+        onQuitarDefensa(idDefensa);
+        await onRecargar();
+      } else {
+        alert(data.mensaje || "No se pudo eliminar la defensa");
+      }
+    } catch {
+      alert("Sin conexión al eliminar la defensa");
+    }
+  };
+
+  const handleGuardarEdicion = async () => {
+    if (!editForm) return;
+
+    const fechaError = validarFechaHoraDefensa(editForm.fecha);
+    if (fechaError) {
+      setEditMsg(fechaError);
+      return;
+    }
+
+    const parsed = defensaEditarSchema.safeParse({
+      titulo: editForm.titulo,
+      nombreEstudiante: editForm.nombreEstudiante,
+      apellidoEstudiante: editForm.apellidoEstudiante,
+      fecha: editForm.fecha,
+      lugar: editForm.lugar,
+    });
+    if (!parsed.success) {
+      const errs: Record<string, string> = {};
+      for (const issue of parsed.error.issues) {
+        const key = String(issue.path[0] ?? "");
+        if (key && !errs[key]) errs[key] = issue.message;
+      }
+      setEditFieldErrors(errs);
+      return;
+    }
+    setEditFieldErrors({});
+
+    setEditLoading(true);
+    setEditMsg("");
+    try {
+      const fechaUTC = localNaiveAISO(editForm.fecha);
+      const res = await fetch(`${API}/admin/defensas/${editForm.idDefensa}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          titulo: editForm.titulo,
+          nombreEstudiante: editForm.nombreEstudiante,
+          apellidoEstudiante: editForm.apellidoEstudiante,
+          fecha: fechaUTC,
+          lugar: editForm.lugar,
+          estado: editForm.estado,
+        }),
+      });
+      const data = await res.json();
+      if (data.ok) {
+        setModalVer(null);
+        setEditForm(null);
+        await onRecargar();
+      } else {
+        setEditMsg(data.mensaje || "Error al guardar");
+      }
+    } catch {
+      setEditMsg("Sin conexión");
+    } finally {
+      setEditLoading(false);
+    }
+  };
+
+  const minFechaHoraActual = (() => {
+    const ahora = new Date();
+    const pad = (value: number) => value.toString().padStart(2, "0");
+    return `${ahora.getFullYear()}-${pad(ahora.getMonth() + 1)}-${pad(
+      ahora.getDate(),
+    )}T${pad(ahora.getHours())}:${pad(ahora.getMinutes())}`;
+  })();
+
+  const handleCancelarDefensa = async () => {
+    if (!editForm) return;
+    if (!window.confirm("¿Cancelar esta defensa?")) return;
+    setEditLoading(true);
+    setEditMsg("");
+    try {
+      const fechaUTC = localNaiveAISO(editForm.fecha);
+      const res = await fetch(`${API}/admin/defensas/${editForm.idDefensa}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          titulo: editForm.titulo,
+          nombreEstudiante: editForm.nombreEstudiante,
+          apellidoEstudiante: editForm.apellidoEstudiante,
+          fecha: fechaUTC,
+          lugar: editForm.lugar,
+          estado: "cancelada",
+        }),
+      });
+      const data = await res.json();
+      if (data.ok) {
+        setModalVer(null);
+        setEditForm(null);
+        await onRecargar();
+      } else {
+        setEditMsg(data.mensaje || "Error al cancelar");
+      }
+    } catch {
+      setEditMsg("Sin conexión");
+    } finally {
+      setEditLoading(false);
+    }
   };
 
   const handleRecordatorio = async (idDefensa: number, idDelegado: number) => {
@@ -1295,13 +1550,19 @@ function VistaAdminDefensas({
     try {
       const res = await fetch(
         `${API}/admin/defensas/${idDefensa}/recordatorio`,
-        { method: "POST" },
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ idDelegado }),
+        },
       );
       const data = await res.json();
       if (data.ok) {
-        alert("Recordatorio enviado");
+        alert(data.mensaje || "Recordatorio enviado");
       } else {
-        alert(data.mensaje || "Error");
+        alert(
+          data.mensaje || data.detalle || "No se pudo enviar el recordatorio",
+        );
       }
     } catch {
       alert("Sin conexión");
@@ -1357,6 +1618,19 @@ function VistaAdminDefensas({
                 {d.nombre} {d.apellido}
               </option>
             ))}
+          </select>
+          <select
+            className="form__input filtro-select"
+            value={filtroEstado}
+            onChange={(e) => setFiltroEstado(e.target.value)}
+            aria-label="Filtrar por estado"
+          >
+            <option value="">Todas</option>
+            <option value="pendientes">Pendientes</option>
+            <option value="completadas">Completadas</option>
+            <option value="rechazadas">Rechazadas</option>
+            <option value="canceladas">Canceladas</option>
+            <option value="sin asignar">Sin asignar</option>
           </select>
           <button
             className="btn-outline"
@@ -1416,20 +1690,47 @@ function VistaAdminDefensas({
                         )}
                       </td>
                       <td>
-                        <BadgeEstado estado={d.estadoAsignacion || d.estado} />
+                        <div className="status-with-note">
+                          <BadgeEstado estado={estadoAdminDefensa(d)} />
+                          {estadoAdminDefensa(d).toLowerCase() ===
+                            "rechazada" && d.motivoRechazo ? (
+                            <p
+                              className="rejected-reason"
+                              title={d.motivoRechazo}
+                            >
+                              {d.motivoRechazo.length > 70
+                                ? `${d.motivoRechazo.slice(0, 70)}...`
+                                : d.motivoRechazo}
+                            </p>
+                          ) : null}
+                        </div>
                       </td>
                       <td>
                         <div className="acciones-row">
-                          <button
-                            className="btn-primary btn-sm"
-                            onClick={() => {
-                              setModalAsignar(d);
-                              setBusqDelegado("");
-                              setDelegadoSel(null);
-                            }}
-                          >
-                            Asignar
-                          </button>
+                          {(() => {
+                            const bloqueaAsignar =
+                              esDefensaCompletada(d) ||
+                              estadoAdminDefensa(d).toLowerCase() === "aceptada";
+                            return (
+                              <button
+                                className={`btn-primary btn-sm ${bloqueaAsignar ? "btn-disabled" : ""}`}
+                                disabled={bloqueaAsignar}
+                                title={
+                                  bloqueaAsignar
+                                    ? "No se puede reasignar esta defensa"
+                                    : "Asignar"
+                                }
+                                onClick={() => {
+                                  if (bloqueaAsignar) return;
+                                  setModalAsignar(d);
+                                  setBusqDelegado("");
+                                  setDelegadoSel(null);
+                                }}
+                              >
+                                Asignar
+                              </button>
+                            );
+                          })()}
                           <button
                             className="btn-danger btn-sm"
                             onClick={() => handleEliminar(d.idDefensa)}
@@ -1439,7 +1740,10 @@ function VistaAdminDefensas({
                           {d.idDelegado && (
                             <button
                               className="btn-outline btn-sm"
-                              disabled={recordatorioLoading.has(d.idDefensa)}
+                              disabled={
+                                recordatorioLoading.has(d.idDefensa) ||
+                                esEstadoFinalizado(estadoAdminDefensa(d))
+                              }
                               onClick={() =>
                                 handleRecordatorio(d.idDefensa, d.idDelegado!)
                               }
@@ -1447,8 +1751,30 @@ function VistaAdminDefensas({
                               Recordatorio
                             </button>
                           )}
-                          <button className="btn-icon" title="Ver">
+                          <button
+                            className="btn-icon"
+                            title={
+                              esDefensaCompletada(d) ? "Ver" : "Ver / Editar"
+                            }
+                            onClick={() => {
+                              setModalVer(d);
+                              setEditForm({
+                                ...d,
+                                fecha: isoALocalNaive(d.fecha),
+                              });
+                              setEditMsg("");
+                              setEditFieldErrors({});
+                            }}
+                          >
                             <Ico d={icons.eye} size={16} />
+                          </button>
+                          <button
+                            className="btn-outline btn-sm"
+                            onClick={() =>
+                              router.push(`/admin/defensas/${d.idDefensa}/evidencias`)
+                            }
+                          >
+                            Evidencias
                           </button>
                         </div>
                       </td>
@@ -1460,6 +1786,228 @@ function VistaAdminDefensas({
           </div>
         )}
       </div>
+
+      {modalVer && editForm && (
+        <Modal
+          title={
+            esDefensaCompletada(editForm) ? "Ver defensa" : "Detalle de defensa"
+          }
+          subtitle={
+            esDefensaCompletada(editForm)
+              ? "Esta defensa ya fue completada y no puede ser editada."
+              : undefined
+          }
+          onClose={() => {
+            setModalVer(null);
+            setEditForm(null);
+            setEditFieldErrors({});
+          }}
+        >
+          <div className="modal__body">
+            <label className="form__label">Título</label>
+            <input
+              className="form__input"
+              value={editForm.titulo}
+              disabled={esDefensaCompletada(editForm)}
+              readOnly={esDefensaCompletada(editForm)}
+              onChange={(e) => {
+                if (esDefensaCompletada(editForm)) return;
+                setEditForm({ ...editForm, titulo: e.target.value });
+                if (editFieldErrors.titulo)
+                  setEditFieldErrors({ ...editFieldErrors, titulo: "" });
+              }}
+            />
+            {editFieldErrors.titulo && (
+              <p className="form__error">{editFieldErrors.titulo}</p>
+            )}
+            <div className="mb-12" />
+
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "1fr 1fr",
+                gap: "12px",
+              }}
+            >
+              <div>
+                <label className="form__label">Nombre estudiante</label>
+                <input
+                  className="form__input"
+                  value={editForm.nombreEstudiante}
+                  disabled={esDefensaCompletada(editForm)}
+                  readOnly={esDefensaCompletada(editForm)}
+                  onChange={(e) => {
+                    if (esDefensaCompletada(editForm)) return;
+                    setEditForm({
+                      ...editForm,
+                      nombreEstudiante: e.target.value,
+                    });
+                    if (editFieldErrors.nombreEstudiante)
+                      setEditFieldErrors({
+                        ...editFieldErrors,
+                        nombreEstudiante: "",
+                      });
+                  }}
+                />
+                {editFieldErrors.nombreEstudiante && (
+                  <p className="form__error">
+                    {editFieldErrors.nombreEstudiante}
+                  </p>
+                )}
+              </div>
+              <div>
+                <label className="form__label">Apellido estudiante</label>
+                <input
+                  className="form__input"
+                  value={editForm.apellidoEstudiante}
+                  disabled={esDefensaCompletada(editForm)}
+                  readOnly={esDefensaCompletada(editForm)}
+                  onChange={(e) => {
+                    if (esDefensaCompletada(editForm)) return;
+                    setEditForm({
+                      ...editForm,
+                      apellidoEstudiante: e.target.value,
+                    });
+                    if (editFieldErrors.apellidoEstudiante)
+                      setEditFieldErrors({
+                        ...editFieldErrors,
+                        apellidoEstudiante: "",
+                      });
+                  }}
+                />
+                {editFieldErrors.apellidoEstudiante && (
+                  <p className="form__error">
+                    {editFieldErrors.apellidoEstudiante}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <label className="form__label mt-12">Fecha</label>
+            <input
+              className="form__input"
+              type="datetime-local"
+              min={minFechaHoraActual}
+              value={editForm.fecha || ""}
+              disabled={esDefensaCompletada(editForm)}
+              readOnly={esDefensaCompletada(editForm)}
+              onChange={(e) => {
+                if (esDefensaCompletada(editForm)) return;
+                setEditForm({ ...editForm, fecha: e.target.value });
+                if (editFieldErrors.fecha)
+                  setEditFieldErrors({ ...editFieldErrors, fecha: "" });
+              }}
+            />
+            {editFieldErrors.fecha && (
+              <p className="form__error">{editFieldErrors.fecha}</p>
+            )}
+            <div className="mb-12" />
+
+            <label className="form__label">Lugar</label>
+            <input
+              className="form__input"
+              value={editForm.lugar}
+              disabled={esDefensaCompletada(editForm)}
+              readOnly={esDefensaCompletada(editForm)}
+              onChange={(e) => {
+                if (esDefensaCompletada(editForm)) return;
+                setEditForm({ ...editForm, lugar: e.target.value });
+                if (editFieldErrors.lugar)
+                  setEditFieldErrors({ ...editFieldErrors, lugar: "" });
+              }}
+            />
+            {editFieldErrors.lugar && (
+              <p className="form__error">{editFieldErrors.lugar}</p>
+            )}
+            <div className="mb-12" />
+
+            <label className="form__label">Estado</label>
+            <div className="mb-12">
+              <BadgeEstado estado={estadoAdminDefensa(editForm)} />
+            </div>
+            {(() => {
+              const estadoVisible = estadoAdminDefensa(editForm).toLowerCase();
+              const estaCompletada = esDefensaCompletada(editForm);
+              const yaFinalizada =
+                estadoVisible === "cancelada" ||
+                estadoVisible === "completada" ||
+                estadoVisible === "completado";
+              if (estaCompletada) return null;
+              return yaFinalizada ? null : (
+                <button
+                  type="button"
+                  className="btn-danger mb-12"
+                  disabled={editLoading}
+                  onClick={handleCancelarDefensa}
+                >
+                  Cancelar defensa
+                </button>
+              );
+            })()}
+
+            {editForm.nombreDelegado && (
+              <p className="text-muted" style={{ fontSize: "0.85rem" }}>
+                Delegado: {editForm.nombreDelegado} {editForm.apellidoDelegado}
+              </p>
+            )}
+
+            {editForm.idAsignacion && (
+              <button
+                type="button"
+                className="btn-outline btn-sm mb-12"
+                onClick={() =>
+                  router.push(
+                    `/admin/defensas/${editForm.idDefensa}/evidencias`,
+                  )
+                }
+              >
+                Ver evidencias
+              </button>
+            )}
+
+            {estadoAdminDefensa(editForm).toLowerCase() === "rechazada" && (
+              <div className="detail-section mt-14">
+                <h4 className="detail-section__title">Motivo de rechazo</h4>
+                <p
+                  className="detail-field__value"
+                  style={{ whiteSpace: "pre-wrap", lineHeight: 1.5 }}
+                >
+                  {editForm.motivoRechazo?.trim() ||
+                    "No se registró motivo de rechazo."}
+                </p>
+              </div>
+            )}
+
+            {editMsg && <p className="form__error mt-8">{editMsg}</p>}
+            {esDefensaCompletada(editForm) && (
+              <p className="form__info mt-8">
+                Esta defensa ya fue completada y no puede ser editada.
+              </p>
+            )}
+          </div>
+          <div className="modal__footer">
+            <button
+              className="btn-outline"
+              onClick={() => {
+                setModalVer(null);
+                setEditForm(null);
+                setEditFieldErrors({});
+              }}
+            >
+              {esDefensaCompletada(editForm) ? "Cerrar" : "Cancelar"}
+            </button>
+            {!esDefensaCompletada(editForm) && (
+              <button
+                className="btn-primary"
+                disabled={editLoading}
+                onClick={handleGuardarEdicion}
+              >
+                {editLoading ? "Guardando…" : "Guardar cambios"}
+              </button>
+            )}
+          </div>
+        </Modal>
+      )}
 
       {modalAsignar && (
         <Modal
@@ -1534,11 +2082,10 @@ function VistaAdminCrearDefensa({
   onCreada,
 }: {
   onBack: () => void;
-  onCreada: () => void;
+  onCreada: () => void | Promise<void>;
 }) {
   const [form, setForm] = useState({
     nombreEstudiante: "",
-    apellidoEstudiante: "",
     titulo: "",
     fecha: "",
     hora: "",
@@ -1548,6 +2095,11 @@ function VistaAdminCrearDefensa({
   });
   const [loading, setLoading] = useState(false);
   const [msg, setMsg] = useState("");
+  const fechaMinima = (() => {
+    const now = new Date();
+    const pad = (value: number) => value.toString().padStart(2, "0");
+    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  })();
   const set =
     (k: string) =>
     (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
@@ -1556,48 +2108,59 @@ function VistaAdminCrearDefensa({
   const handleCrear = async (e: React.FormEvent) => {
     e.preventDefault();
     setMsg("");
+    setLoading(true);
     try {
-      // Validar con Zod
-      defensaSchema.parse({
-        estudianteNombre: form.nombreEstudiante,
-        estudianteApellido: form.apellidoEstudiante,
-        titulo: form.titulo,
-        fecha: form.fecha,
-        hora: form.hora,
-        lugar: form.lugar
-      });
+      const nombreCompleto = form.nombreEstudiante.trim();
+      const { nombre, apellido } = parseNombreEstudiante(nombreCompleto);
+      const titulo = form.titulo.trim();
+      const lugar = form.lugar.trim();
 
-      setLoading(true);
-      const iso =
-        form.fecha && form.hora
-          ? new Date(`${form.fecha}T${form.hora}:00`)
-              .toISOString()
-              .slice(0, 19)
-              .replace("T", " ")
-          : null;
+      const faltantes: string[] = [];
+      if (!nombreCompleto) faltantes.push("nombre del estudiante");
+      if (!titulo) faltantes.push("título");
+      if (!lugar) faltantes.push("lugar");
+      if (!form.fecha || !form.hora) faltantes.push("fecha y hora");
+
+      if (faltantes.length > 0) {
+        setMsg(`Faltan campos obligatorios: ${faltantes.join(", ")}`);
+        return;
+      }
+
+      const iso = buildFechaHoraISO(form.fecha, form.hora);
+      if (!iso) {
+        setMsg("Fecha u hora inválida. Revisa los campos de fecha y hora.");
+        return;
+      }
+
+      const fechaError = validarFechaHoraDefensa(iso);
+      if (fechaError) {
+        setMsg(fechaError);
+        return;
+      }
+
       const res = await fetch(`${API}/defensas`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          estudianteNombre: form.nombreEstudiante.trim(),
-          estudianteApellido: form.apellidoEstudiante.trim(),
-          titulo: form.titulo.trim(),
+          nombreEstudiante: nombreCompleto,
+          estudianteNombre: nombre,
+          estudianteApellido: apellido,
+          titulo,
           fecha: iso,
-          lugar: form.lugar.trim(),
+          hora: form.hora,
+          lugar,
+          direccion: form.direccion.trim() || null,
+          observaciones: form.observaciones.trim() || null,
         }),
       });
       const data = await res.json();
-      if (!data.ok) setMsg(data.error || "No se pudo crear");
+      if (!data.ok) setMsg(data.mensaje || data.error || "No se pudo crear");
       else {
         setMsg("Defensa creada ✓");
-        setTimeout(() => onCreada(), 1000);
+        await onCreada();
       }
-    } catch (err) {
-      if (err instanceof ZodError) {
-        setMsg(err.issues[0].message);
-      } else {
-        setMsg("Sin conexión");
-      }
+    } catch {
+      setMsg("Sin conexión");
     } finally {
       setLoading(false);
     }
@@ -1623,27 +2186,15 @@ function VistaAdminCrearDefensa({
             Los campos marcados con * son obligatorios
           </p>
 
-          <div className="grid-2 mb-14">
-            <div className="form__group">
-              <label className="form__label">Nombre del estudiante *</label>
-              <input
-                className="form__input"
-                placeholder="Ej. María"
-                value={form.nombreEstudiante}
-                onChange={set("nombreEstudiante")}
-                required
-              />
-            </div>
-            <div className="form__group">
-              <label className="form__label">Apellido del estudiante *</label>
-              <input
-                className="form__input"
-                placeholder="Ej. González Pérez"
-                value={form.apellidoEstudiante}
-                onChange={set("apellidoEstudiante")}
-                required
-              />
-            </div>
+          <div className="form__group mb-14">
+            <label className="form__label">Nombre del estudiante *</label>
+            <input
+              className="form__input"
+              placeholder="Ej. María González Pérez"
+              value={form.nombreEstudiante}
+              onChange={set("nombreEstudiante")}
+              required
+            />
           </div>
           <div className="form__group mb-14">
             <label className="form__label">Título o perfil de tesis *</label>
@@ -1667,6 +2218,7 @@ function VistaAdminCrearDefensa({
                 className="form__input"
                 title="Fecha"
                 aria-label="Fecha"
+                min={fechaMinima}
                 value={form.fecha}
                 onChange={set("fecha")}
                 required
@@ -1701,7 +2253,7 @@ function VistaAdminCrearDefensa({
             />
           </div>
           <div className="form__group mb-14">
-            <label className="form__label">Dirección *</label>
+            <label className="form__label">Dirección</label>
             <input
               className="form__input"
               placeholder="Ej. Av. Heroinas #1234, Cochabamba"
@@ -1757,6 +2309,7 @@ function VistaAdminDelegados() {
     telefono: "",
     password: "",
   });
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [inviteModalOpen, setInviteModalOpen] = useState(false);
   const [inviteLink, setInviteLink] = useState("");
   const [inviteLoading, setInviteLoading] = useState(false);
@@ -1785,7 +2338,10 @@ function VistaAdminDelegados() {
   const cargar = () => {
     setLoading(true);
     setError("");
-    fetch(`${API}/admin/delegados/detalle`)
+    fetch(`${API}/admin/delegados/detalle?_=${Date.now()}`, {
+      cache: "no-store",
+      headers: { "Cache-Control": "no-cache", Pragma: "no-cache" },
+    })
       .then((r) => r.json())
       .then((d) => {
         if (d.ok) setDelegados(d.delegados || []);
@@ -1800,22 +2356,30 @@ function VistaAdminDelegados() {
   }, []);
 
   const save = async () => {
-    setError("");
-    try {
-      // Validar con Zod (reutilizamos signupSchema sin Confirmar ya que es gestión interna)
-      // Pero mejor una validación específica rápida aquí o usar signupSchema ajustado
-      if (!form.nombre || !form.apellido || !form.correo) {
-         throw new Error("Nombre, apellido y correo son obligatorios");
+    const schema =
+      modal?.mode === "new" ? delegadoNuevoSchema : delegadoEditarSchema;
+    const parsed = schema.safeParse(form);
+    if (!parsed.success) {
+      const errs: Record<string, string> = {};
+      for (const issue of parsed.error.issues) {
+        const key = String(issue.path[0] ?? "");
+        if (key && !errs[key]) errs[key] = issue.message;
       }
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.correo)) {
-         throw new Error("Correo inválido");
-      }
+      setFieldErrors(errs);
+      return;
+    }
+    setFieldErrors({});
 
+    try {
+      const payload =
+        modal?.mode === "edit" && !form.password.trim()
+          ? { ...form, password: undefined }
+          : form;
       if (modal?.mode === "new") {
         const res = await fetch(`${API}/admin/delegados`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(form),
+          body: JSON.stringify(payload),
         });
         const d = await res.json();
         if (!d.ok) throw new Error(d.mensaje || "Error");
@@ -1825,7 +2389,7 @@ function VistaAdminDelegados() {
           {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(form),
+            body: JSON.stringify(payload),
           },
         );
         const d = await res.json();
@@ -1905,6 +2469,7 @@ function VistaAdminDelegados() {
                             telefono: d.telefono || "",
                             password: "",
                           });
+                          setFieldErrors({});
                           setModal({ mode: "edit", delegado: d });
                         }}
                       >
@@ -2003,7 +2568,10 @@ function VistaAdminDelegados() {
       {modal && (
         <Modal
           title={modal.mode === "new" ? "Nuevo delegado" : "Editar delegado"}
-          onClose={() => setModal(null)}
+          onClose={() => {
+            setModal(null);
+            setFieldErrors({});
+          }}
         >
           <div className="modal__body">
             <div className="form__group mb-12">
@@ -2015,8 +2583,15 @@ function VistaAdminDelegados() {
                 className="form__input"
                 type="text"
                 value={form.nombre}
-                onChange={(e) => setForm({ ...form, nombre: e.target.value })}
+                onChange={(e) => {
+                  setForm({ ...form, nombre: e.target.value });
+                  if (fieldErrors.nombre)
+                    setFieldErrors({ ...fieldErrors, nombre: "" });
+                }}
               />
+              {fieldErrors.nombre && (
+                <p className="form__error">{fieldErrors.nombre}</p>
+              )}
             </div>
 
             <div className="form__group mb-12">
@@ -2028,8 +2603,15 @@ function VistaAdminDelegados() {
                 className="form__input"
                 type="text"
                 value={form.apellido}
-                onChange={(e) => setForm({ ...form, apellido: e.target.value })}
+                onChange={(e) => {
+                  setForm({ ...form, apellido: e.target.value });
+                  if (fieldErrors.apellido)
+                    setFieldErrors({ ...fieldErrors, apellido: "" });
+                }}
               />
+              {fieldErrors.apellido && (
+                <p className="form__error">{fieldErrors.apellido}</p>
+              )}
             </div>
 
             <div className="form__group mb-12">
@@ -2041,8 +2623,15 @@ function VistaAdminDelegados() {
                 className="form__input"
                 type="email"
                 value={form.correo}
-                onChange={(e) => setForm({ ...form, correo: e.target.value })}
+                onChange={(e) => {
+                  setForm({ ...form, correo: e.target.value });
+                  if (fieldErrors.correo)
+                    setFieldErrors({ ...fieldErrors, correo: "" });
+                }}
               />
+              {fieldErrors.correo && (
+                <p className="form__error">{fieldErrors.correo}</p>
+              )}
             </div>
 
             <div className="form__group mb-12">
@@ -2054,8 +2643,15 @@ function VistaAdminDelegados() {
                 className="form__input"
                 type="text"
                 value={form.telefono}
-                onChange={(e) => setForm({ ...form, telefono: e.target.value })}
+                onChange={(e) => {
+                  setForm({ ...form, telefono: e.target.value });
+                  if (fieldErrors.telefono)
+                    setFieldErrors({ ...fieldErrors, telefono: "" });
+                }}
               />
+              {fieldErrors.telefono && (
+                <p className="form__error">{fieldErrors.telefono}</p>
+              )}
             </div>
 
             <div className="form__group mb-12">
@@ -2069,8 +2665,15 @@ function VistaAdminDelegados() {
                 className="form__input"
                 type="password"
                 value={form.password}
-                onChange={(e) => setForm({ ...form, password: e.target.value })}
+                onChange={(e) => {
+                  setForm({ ...form, password: e.target.value });
+                  if (fieldErrors.password)
+                    setFieldErrors({ ...fieldErrors, password: "" });
+                }}
               />
+              {fieldErrors.password && (
+                <p className="form__error">{fieldErrors.password}</p>
+              )}
             </div>
 
             {modal.mode === "edit" && modal.delegado && (
@@ -2105,7 +2708,10 @@ function VistaAdminDelegados() {
           <div className="modal__footer">
             <button
               className="btn-outline"
-              onClick={() => setModal(null)}
+              onClick={() => {
+                setModal(null);
+                setFieldErrors({});
+              }}
               type="button"
             >
               Cancelar
@@ -2134,14 +2740,17 @@ function VistaAdminPagos() {
   const [pagos, setPagos] = useState<Pago[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [mensaje, setMensaje] = useState("");
+  const [marcandoId, setMarcandoId] = useState<number | null>(null);
 
   const cargar = () => {
     setLoading(true);
+    setError("");
     fetch(`${API}/admin/pagos`)
       .then((r) => r.json())
       .then((d) => {
         if (d.ok) setPagos(d.pagos || []);
-        else setError(d.error || "Error");
+        else setError(d.mensaje || d.error || "Error al cargar pagos");
       })
       .catch(() => setError("Sin conexión"))
       .finally(() => setLoading(false));
@@ -2150,13 +2759,39 @@ function VistaAdminPagos() {
     cargar();
   }, []);
 
-  const marcarPagado = async (idPago: number) => {
-    await fetch(`${API}/admin/pagos/${idPago}/pagar`, { method: "PUT" });
-    cargar();
+  const confirmarPago = async (p: Pago) => {
+    const key = p.idPago > 0 ? p.idPago : p.idDefensa;
+    setMarcandoId(key);
+    setMensaje("");
+    setError("");
+    try {
+      const res = await fetch(
+        `${API}/admin/pagos/${p.idPago > 0 ? p.idPago : 0}/pagar`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ idDefensa: p.idDefensa }),
+        },
+      );
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        setError(data.mensaje || "No se pudo confirmar el pago");
+        return;
+      }
+      setMensaje(
+        "Pago confirmado. El delegado verá el estado como Completado.",
+      );
+      cargar();
+    } catch {
+      setError("Sin conexión al confirmar el pago");
+    } finally {
+      setMarcandoId(null);
+    }
   };
 
-  const pendientes = pagos.filter((p) => p.estado === "pendiente");
-  const completados = pagos.filter((p) => p.estado === "pagado");
+  const pendientes = pagos.filter((p) =>
+    esPagoPendiente(p.estado, p.fechaPago),
+  );
 
   return (
     <>
@@ -2164,96 +2799,79 @@ function VistaAdminPagos() {
         <div>
           <h2 className="admin-page-title">Pagos Pendientes</h2>
           <p className="admin-page-sub">
-            Gestiona los pagos de las defensas completadas
+            Defensas completadas por delegados. Confirma el pago con el botón.
           </p>
         </div>
       </div>
 
-      <div className="admin-cards grid-3">
-        {[
-          {
-            label: "Pagos pendientes",
-            value: pendientes.length,
-            tone: "yellow",
-            ico: icons.bell,
-          },
-          {
-            label: "Pagos completados",
-            value: completados.length,
-            tone: "green",
-            ico: icons.checkCirc,
-          },
-          {
-            label: "Total de defensas",
-            value: pagos.length,
-            tone: "blue",
-            ico: icons.dollar,
-          },
-        ].map((c) => (
-          <div key={c.label} className="admin-card">
-            <div className="admin-card__top">
-              <span className="admin-card__label">{c.label}</span>
-              <div className={`admin-card__ico admin-card__ico--${c.tone}`}>
-                <Ico d={c.ico} size={16} />
-              </div>
-            </div>
-            <div className="admin-card__value">{c.value}</div>
-          </div>
-        ))}
-      </div>
+      {mensaje && <p className="form__msg--ok mb-16">{mensaje}</p>}
+      {error && !loading && <p className="form__error mb-16">{error}</p>}
 
       <div className="admin-panel">
-        <h3 className="page-title mb-16">Defensas con pagos pendientes</h3>
+        <h3 className="page-title mb-16">
+          Pagos por confirmar ({pendientes.length})
+        </h3>
         {loading ? (
           <Spinner />
-        ) : error ? (
-          <p className="form__error">{error}</p>
         ) : (
           <div className="table-wrap">
             <table className="table">
               <thead>
                 <tr>
                   <th>Estudiante</th>
+                  <th>Título de tesis</th>
                   <th>Delegado</th>
-                  <th>Fecha de defensa</th>
-                  <th>Estado de pago</th>
+                  <th>Fecha defensa</th>
+                  <th>Estado pago</th>
                   <th>Acción</th>
                 </tr>
               </thead>
               <tbody>
                 {pendientes.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="td-empty">
-                      Sin pagos pendientes
+                    <td colSpan={6} className="td-empty">
+                      No hay pagos pendientes. Cuando un delegado complete una
+                      defensa, aparecerá aquí.
                     </td>
                   </tr>
                 ) : (
-                  pendientes.map((p) => (
-                    <tr key={p.idPago}>
-                      <td className="td-bold">
-                        {p.nombreEstudiante} {p.apellidoEstudiante}
-                      </td>
-                      <td>
-                        {p.nombreDelegado
-                          ? `${p.nombreDelegado} ${p.apellidoDelegado}`
-                          : "-"}
-                      </td>
-                      <td>{fFechaCorta(p.fecha)}</td>
-                      <td>
-                        <span className="badge badge--pend-pago">
-                          Pendiente de pago
-                        </span>
-                      </td>
-                      <td>
-                        <button
-                          className="btn-pago"
-                          onClick={() => marcarPagado(p.idPago)}
-                        >
-                          <Ico d={icons.dollar} size={15} /> Marcar como pagado
-                        </button>
-                      </td>
-                    </tr>
-                  ))
+                  pendientes.map((p) => {
+                    const rowKey =
+                      p.idPago > 0 ? `pago-${p.idPago}` : `def-${p.idDefensa}`;
+                    const busyId = p.idPago > 0 ? p.idPago : p.idDefensa;
+                    return (
+                      <tr key={rowKey}>
+                        <td className="td-bold">
+                          {p.nombreEstudiante} {p.apellidoEstudiante}
+                        </td>
+                        <td className="td-truncate">{p.titulo || "—"}</td>
+                        <td>
+                          {p.nombreDelegado
+                            ? `${p.nombreDelegado} ${p.apellidoDelegado}`
+                            : "—"}
+                        </td>
+                        <td>{fFechaCorta(p.fecha)}</td>
+                        <td>
+                          <span className="badge badge--pend-pago">
+                            Pendiente
+                          </span>
+                        </td>
+                        <td>
+                          <button
+                            type="button"
+                            className="btn-pago"
+                            disabled={marcandoId === busyId}
+                            onClick={() => confirmarPago(p)}
+                          >
+                            <Ico d={icons.checkCirc} size={15} />
+                            {marcandoId === busyId
+                              ? " Confirmando..."
+                              : " Confirmar pago"}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -2330,26 +2948,51 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(true);
   const [detalle, setDetalle] = useState<Defensa | null>(null);
   const [evidencia, setEvidencia] = useState<Defensa | null>(null);
+  const defensasFetchId = useRef(0);
+  const defensasLoadedOnce = useRef(false);
 
-  const cargarDefensas = () => {
-    if (!usuario) return;
-    setLoading(true);
-    const url =
+  const quitarDefensaLocal = useCallback((idDefensa: number) => {
+    const id = Number(idDefensa);
+    setDefensas((prev) => prev.filter((d) => Number(d.idDefensa) !== id));
+  }, []);
+
+  const cargarDefensas = useCallback((): Promise<void> => {
+    if (!usuario) return Promise.resolve();
+    const fetchId = ++defensasFetchId.current;
+    if (!defensasLoadedOnce.current) {
+      setLoading(true);
+    }
+    const base =
       usuario.rol === 0
         ? `${API}/admin/defensas`
         : `${API}/defensas/${usuario.id}`;
-    fetch(url)
+    const url = `${base}?_=${Date.now()}`;
+    return fetch(url, {
+      cache: "no-store",
+      headers: { "Cache-Control": "no-cache", Pragma: "no-cache" },
+    })
       .then((r) => r.json())
       .then((d) => {
-        if (d.ok) setDefensas(d.defensas);
+        if (fetchId !== defensasFetchId.current) return;
+        if (d.ok) {
+          defensasLoadedOnce.current = true;
+          setDefensas(d.defensas ?? []);
+        }
       })
       .catch(console.error)
-      .finally(() => setLoading(false));
-  };
+      .finally(() => {
+        if (fetchId === defensasFetchId.current) {
+          setLoading(false);
+        }
+      });
+  }, [usuario]);
 
   const cargarDelegados = () => {
     if (!usuario || usuario.rol !== 0) return;
-    fetch(`${API}/admin/delegados/detalle`)
+    fetch(`${API}/admin/delegados/detalle?_=${Date.now()}`, {
+      cache: "no-store",
+      headers: { "Cache-Control": "no-cache", Pragma: "no-cache" },
+    })
       .then((r) => r.json())
       .then((d) => {
         if (d.ok) setDelegados(d.delegados || []);
@@ -2362,6 +3005,26 @@ export default function Dashboard() {
     cargarDefensas();
     cargarDelegados();
   }, [usuario]);
+
+  useEffect(() => {
+    if (!usuario) return;
+    const refrescar = () => {
+      if (document.visibilityState !== "visible") return;
+      cargarDefensas();
+      if (usuario.rol === 0) cargarDelegados();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") refrescar();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", refrescar);
+    const interval = setInterval(refrescar, 20_000);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", refrescar);
+      clearInterval(interval);
+    };
+  }, [usuario, cargarDefensas]);
 
   useEffect(() => {
     if (!usuario || authLoading) return;
@@ -2423,16 +3086,29 @@ export default function Dashboard() {
 
   const handleEvidencia = async ({
     defensa,
+    imagen,
+    pdf,
     comentarios,
   }: {
     defensa: Defensa;
+    imagen?: File | null;
+    pdf?: File | null;
     comentarios?: string;
   }) => {
-    await fetch(`${API}/asignacion/${defensa.idAsignacion}/completar`, {
+    const form = new FormData();
+    form.set("comentarios", comentarios || "");
+    if (imagen) form.set("imagen", imagen);
+    if (pdf) form.set("pdf", pdf);
+
+    const res = await fetch(`${API}/asignacion/${defensa.idAsignacion}/completar`, {
       method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ comentarios }),
+      body: form,
     });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      alert(data.mensaje || "Error al completar la defensa");
+      return;
+    }
     router.push("/delegado/completadas");
     cargarDefensas();
   };
@@ -2459,8 +3135,8 @@ export default function Dashboard() {
           return (
             <VistaAdminCrearDefensa
               onBack={() => router.push("/admin/defensas")}
-              onCreada={() => {
-                cargarDefensas();
+              onCreada={async () => {
+                await cargarDefensas();
                 router.push("/admin/defensas");
               }}
             />
@@ -2473,8 +3149,9 @@ export default function Dashboard() {
               loading={loading}
               delegados={delegados}
               onIrCrear={() => router.push("/admin/defensas/nueva")}
-              onRecargar={() => {
-                cargarDefensas();
+              onQuitarDefensa={quitarDefensaLocal}
+              onRecargar={async () => {
+                await cargarDefensas();
                 cargarDelegados();
               }}
             />
